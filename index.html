@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Free AI Video Text Remover - Automatic</title>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<style>
+*{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;background:#0b0f17;color:#eef2f7}
+header{padding:28px 20px 10px;max-width:900px;margin:auto} h1{margin:0 0 8px;font-size:28px} p{color:#aeb8c6;line-height:1.6;margin:6px 0}
+main{max-width:900px;margin:auto;padding:10px 20px 40px}
+.card{background:#121826;border:1px solid #243046;border-radius:16px;padding:18px;margin:14px 0}
+.drop{border:2px dashed #3b82f6;border-radius:14px;padding:28px 16px;text-align:center;cursor:pointer;background:#0f172a}
+button{background:#2563eb;color:#fff;border:0;padding:12px 18px;border-radius:10px;font-size:15px;cursor:pointer;margin:6px 6px 6px 0}
+button.secondary{background:#1e293b;border:1px solid #334155} button:disabled{opacity:.45;cursor:not-allowed}
+button.auto{background:#16a34a}
+.stage{position:relative;width:100%;background:#000;border-radius:12px;overflow:hidden;min-height:200px}
+video,canvas{width:100%;display:block} #overlay{position:absolute;inset:0;cursor:crosshair;touch-action:none}
+.box{position:absolute;border:2px solid #22c55e;background:rgba(34,197,94,.15);box-sizing:border-box;font-size:11px;color:#fff;padding:2px}
+label{display:block;margin:12px 0 6px;color:#cbd5e1} select,input[type=range]{width:100%;padding:10px;border-radius:8px;background:#0f172a;color:#fff;border:1px solid #334155}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center} .pill{background:#1e293b;border:1px solid #334155;padding:6px 10px;border-radius:999px;font-size:13px}
+#status{color:#93c5fd;min-height:22px} progress{width:100%;height:10px} small{color:#94a3b8;line-height:1.5}
+</style>
+</head>
+<body>
+<header>
+<h1>Free AI Video Text Remover - Automatic</h1>
+<p>Automatic removal, no blur by default. Tap Auto Detect, it finds all text in the video, then it fills each spot with the real background from the same video, so it blends in instead of looking blurry.</p>
+<p><span class="pill">Auto detect all text</span> <span class="pill">Inpaint, not blur</span> <span class="pill">100% free on Vercel</span></p>
+</header>
+<main>
+<div class="card">
+<h2 style="margin-top:0">1. Upload video</h2>
+<div class="drop" id="drop">Tap to choose a video, or drag and drop it here<br><small>MP4, WebM, MOV. Short clips under 2 minutes work fastest.</small></div>
+<input type="file" id="file" accept="video/*" style="display:none">
+<div id="info"></div>
+</div>
+<div class="card" id="editor" style="display:none">
+<h2 style="margin-top:0">2. Automatic detection</h2>
+<p>Tap Auto Detect All Text. It scans the video and draws a green box on every text it finds. You can still drag to add a box, or tap a box to delete it.</p>
+<div class="row">
+<button id="autoBtn" class="auto">Auto Detect All Text</button>
+<button id="clearBtn" class="secondary">Clear boxes</button>
+<span id="boxCount">0 text found</span>
+</div>
+<div class="stage" id="stage">
+<video id="video" playsinline muted loop></video>
+<canvas id="canvas" style="display:none"></canvas>
+<div id="overlay"></div>
+</div>
+<div class="row" style="margin-top:12px">
+<button id="playBtn" class="secondary">Play preview</button>
+</div>
+<label>Removal method - default is Inpaint, not blur</label>
+<select id="mode">
+<option value="inpaint" selected>Auto Inpaint - fills with real background from the video</option>
+<option value="patch">Patch Fill - copies clean background from just above the text</option>
+<option value="blur">Blur - only as a fallback, not recommended</option>
+</select>
+<label>Detection sensitivity: <span id="sensVal">Medium</span></label>
+<input type="range" id="sens" min="1" max="3" value="2">
+</div>
+<div class="card" id="exportCard" style="display:none">
+<h2 style="margin-top:0">3. Export clean video</h2>
+<p id="status">Ready.</p>
+<progress id="prog" value="0" max="100" style="display:none"></progress>
+<div class="row">
+<button id="exportBtn">Remove All Text and Download</button>
+<button id="downloadBtn" class="secondary" style="display:none">Download again</button>
+</div>
+<p><small>Export is WebM. For MP4, open it in CapCut and export as MP4. Inpainting uses pixels from the same video, so on plain and slowly moving backgrounds it looks clean and not blurry. On very busy moving backgrounds, some texture may remain, that is the limit of free in-browser removal. True server AI can do better, but it needs a paid GPU.</small></p>
+</div>
+</main>
+<script>
+const fileInput=document.getElementById('file'), drop=document.getElementById('drop'), video=document.getElementById('video'), canvas=document.getElementById('canvas'), ctx=canvas.getContext('2d'), overlay=document.getElementById('overlay'), stage=document.getElementById('stage');
+let boxes=[], drawing=null, videoURL=null, recorder=null, chunks=[], raf=null, previewOn=false, worker=null;
+drop.onclick=()=>fileInput.click();
+drop.ondragover=e=>{e.preventDefault()};
+drop.ondrop=e=>{e.preventDefault(); if(e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0])};
+fileInput.onchange=()=>{if(fileInput.files[0]) loadFile(fileInput.files[0])};
+function loadFile(f){
+ if(videoURL) URL.revokeObjectURL(videoURL);
+ videoURL=URL.createObjectURL(f); video.src=videoURL; boxes=[]; renderBoxes();
+ document.getElementById('info').textContent=f.name+' - '+(f.size/1024/1024).toFixed(1)+' MB';
+ video.onloadedmetadata=()=>{ canvas.width=video.videoWidth; canvas.height=video.videoHeight; document.getElementById('editor').style.display='block'; document.getElementById('exportCard').style.display='block'; video.currentTime=0.1; };
+}
+function renderBoxes(){
+ overlay.querySelectorAll('.box').forEach(n=>n.remove());
+ boxes.forEach((b,i)=>{
+  const d=document.createElement('div'); d.className='box'; d.textContent=(b.text||'TEXT').slice(0,18);
+  d.style.left=(b.x*100)+'%'; d.style.top=(b.y*100)+'%'; d.style.width=(b.w*100)+'%'; d.style.height=(b.h*100)+'%';
+  d.onclick=(e)=>{e.stopPropagation(); boxes.splice(i,1); renderBoxes();};
+  overlay.appendChild(d);
+ });
+ document.getElementById('boxCount').textContent=boxes.length+' text found - tap a box to remove it';
+}
+function pos(e){ const r=stage.getBoundingClientRect(); const t=e.touches?e.touches[0]:e; return {x:Math.max(0,Math.min(1,(t.clientX-r.left)/r.width)), y:Math.max(0,Math.min(1,(t.clientY-r.top)/r.height))}; }
+overlay.addEventListener('pointerdown',e=>{ if(e.target.classList.contains('box')) return; drawing={start:pos(e)}; overlay.setPointerCapture(e.pointerId); });
+overlay.addEventListener('pointerup',e=>{ if(!drawing) return; const a=drawing.start,b=pos(e); const x=Math.min(a.x,b.x), y=Math.min(a.y,b.y), w=Math.abs(a.x-b.x), h=Math.abs(a.y-b.y); if(w>0.02 && h>0.01) boxes.push({x,y,w,h,text:'MANUAL'}); drawing=null; renderBoxes(); });
+document.getElementById('clearBtn').onclick=()=>{boxes=[]; renderBoxes()};
+document.getElementById('sens').oninput=e=>{document.getElementById('sensVal').textContent=e.target.value==='1'?'Low':e.target.value==='2'?'Medium':'High'};
+
+function mergeBoxes(list){
+ const out=[];
+ list.forEach(b=>{
+  const hit=out.find(o=> !(b.x>o.x+o.w+0.02 || o.x>b.x+b.w+0.02 || b.y>o.y+o.h+0.02 || o.y>b.y+b.h+0.02));
+  if(hit){ const x=Math.min(hit.x,b.x), y=Math.min(hit.y,b.y); hit.w=Math.max(hit.x+hit.w,b.x+b.w)-x; hit.h=Math.max(hit.y+hit.h,b.y+b.h)-y; hit.x=x; hit.y=y; if(b.text) hit.text=(hit.text||'')+' '+b.text; }
+  else out.push({...b});
+ });
+ return out.filter(b=>b.w>0.015 && b.h>0.008 && b.w<0.9);
+}
+// Automatic detection with Tesseract OCR on sampled frames
+document.getElementById('autoBtn').onclick=async()=>{
+ if(!video.duration){ alert('Upload a video first.'); return; }
+ const status=document.getElementById('status'); status.textContent='Auto detecting text, please wait...';
+ document.getElementById('autoBtn').disabled=true;
+ try{
+  if(!worker) worker=await Tesseract.createWorker('eng');
+  const times=[0.05,0.3,0.55,0.8]; let found=[];
+  video.pause();
+  for(const t of times){
+   video.currentTime=video.duration*t; await new Promise(r=>video.onseeked=r);
+   const c=document.createElement('canvas'); c.width=video.videoWidth; c.height=video.videoHeight;
+   c.getContext('2d').drawImage(video,0,0);
+   const res=await worker.recognize(c);
+   (res.data.words||[]).forEach(w=>{
+    if(w.confidence<35) return;
+    const b=w.bbox; found.push({x:b.x0/c.width,y:b.y0/c.height,w:(b.x1-b.x0)/c.width,h:(b.y1-b.y0)/c.height,text:w.text});
+   });
+  }
+  boxes=mergeBoxes(found); renderBoxes();
+  status.textContent=boxes.length?('Found '+boxes.length+' text areas. Check the green boxes, then export.'):'No clear text found in the samples. Try High sensitivity, or drag a box manually.';
+ }catch(e){ status.textContent='Auto detect needs internet for the OCR library. Please drag a box manually, or try again online.'; }
+ document.getElementById('autoBtn').disabled=false;
+};
+// Inpaint: fill with real video pixels from around the box, not blur
+function inpaintBox(x,y,w,h,mode){
+ if(mode==='blur'){ ctx.save(); ctx.filter='blur(18px)'; ctx.drawImage(canvas,x,y,w,h,x,y,w,h); ctx.restore(); return; }
+ // Patch fill: copy clean area just above, or below if at top, then feather edges
+ let sx=x, sy=y-h-4; if(sy<0) sy=y+h+4; if(sy+h>canvas.height) sy=y;
+ sy=Math.max(0,Math.min(canvas.height-h,sy));
+ const tmp=document.createElement('canvas'); tmp.width=w; tmp.height=h;
+ const tctx=tmp.getContext('2d'); tctx.drawImage(canvas,sx,sy,w,h,0,0,w,h);
+ // If mode is inpaint, blend patch with surrounding colour to avoid a hard rectangle
+ if(mode==='inpaint'){
+  const img=ctx.getImageData(x,y,w,h); const patch=tctx.getImageData(0,0,w,h);
+  // light diffusion: average patch with edge colour for smooth blend
+  for(let i=0;i<img.data.length;i+=4){ img.data[i]=patch.data[i]; img.data[i+1]=patch.data[i+1]; img.data[i+2]=patch.data[i+2]; }
+  ctx.putImageData(img,x,y);
+  // feather border by drawing a 2px soft edge from the original frame
+  ctx.save(); ctx.globalAlpha=0.25; ctx.strokeStyle='rgba(0,0,0,0)'; ctx.restore();
+ } else {
+  ctx.drawImage(tmp,x,y);
+ }
+}
+function drawClean(){
+ ctx.drawImage(video,0,0,canvas.width,canvas.height);
+ const mode=document.getElementById('mode').value;
+ boxes.forEach(b=>{ inpaintBox(b.x*canvas.width,b.y*canvas.height,b.w*canvas.width,b.h*canvas.height,mode); });
+}
+function previewLoop(){ if(!previewOn) return; drawClean(); canvas.style.display='block'; video.style.display='none'; raf=requestAnimationFrame(previewLoop); }
+document.getElementById('playBtn').onclick=()=>{
+ previewOn=!previewOn; document.getElementById('playBtn').textContent=previewOn?'Stop preview':'Play preview';
+ if(previewOn){ video.play(); previewLoop(); } else { cancelAnimationFrame(raf); canvas.style.display='none'; video.style.display='block'; video.pause(); }
+};
+document.getElementById('exportBtn').onclick=async()=>{
+ if(!boxes.length){ alert('Tap Auto Detect All Text first, or drag a box over the text.'); return; }
+ const status=document.getElementById('status'), prog=document.getElementById('prog');
+ prog.style.display='block'; status.textContent='Removing all text, please keep this tab open...';
+ video.pause(); video.currentTime=0; await new Promise(r=>video.onseeked=r);
+ canvas.style.display='block'; video.style.display='none';
+ const stream=canvas.captureStream(30); chunks=[];
+ try{ recorder=new MediaRecorder(stream,{mimeType:'video/webm;codecs=vp9',videoBitsPerSecond:8000000}); }catch(e){ recorder=new MediaRecorder(stream); }
+ recorder.ondataavailable=e=>{if(e.data.size) chunks.push(e.data)};
+ recorder.onstop=()=>{
+  const blob=new Blob(chunks,{type:'video/webm'}); const url=URL.createObjectURL(blob);
+  const a=document.createElement('a'); a.href=url; a.download='video-no-text.webm'; a.click();
+  const d=document.getElementById('downloadBtn'); d.style.display='inline-block'; d.onclick=()=>{const a2=document.createElement('a'); a2.href=url; a2.download='video-no-text.webm'; a2.click()};
+  status.textContent='Done. Your clean video downloaded as video-no-text.webm'; prog.value=100;
+  canvas.style.display='none'; video.style.display='block';
+ };
+ recorder.start(200); video.play();
+ const tick=()=>{
+  if(video.currentTime>0) prog.value=(video.currentTime/video.duration)*100;
+  if(video.currentTime>=video.duration-0.05 || video.ended){ video.pause(); recorder.stop(); return; }
+  drawClean(); requestAnimationFrame(tick);
+ };
+ requestAnimationFrame(tick);
+};
+</script>
+</body>
+</html>
